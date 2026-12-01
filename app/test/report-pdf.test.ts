@@ -1,5 +1,8 @@
 // report.pdf 의 HTML: 보고서에 실린 실행 이름·규칙 설명은 글자 그대로 보여야 하고 마크업으로 해석되면 안 된다.
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
+
+// HTML 변환만 시험한다. Electron 바이너리가 없는 환경(새 npm ci)에서도 돌도록 다른 시험과 같이 electron 을 대신한다.
+vi.mock("electron", () => ({ BrowserWindow: class {} }));
 import { reportHtml } from "../src/main/reportPdf";
 
 describe("reportHtml", () => {
