@@ -15,6 +15,7 @@ import * as db from "./db";
 import * as input from "./input";
 import { writeExtraOutputs, runOutputs, exportBundle, APP_VERSION } from "./outputs";
 import { ensureReportPdf } from "./reportPdf";
+import { recoverRuns } from "./recover";
 import * as rs from "./ruleset";
 import { createHash } from "node:crypto";
 import { loadCodelists } from "@engine/load.js";
@@ -242,6 +243,8 @@ function runInWorker(job: WorkerRun, onProgress?: (m: { stage: string; done: num
 }
 
 async function runValidation(req: RunRequest): Promise<RunRecord> {
+  // 실행 기록을 남길 수 없으면 결과 파일을 만들기 전에 멈춘다 (DB 에 없는 실행 폴더가 남지 않도록)
+  await db.ensureOpen();
   if (running) throw new Error("이미 검증이 실행 중입니다");
   const info = cohortOf(req.cohort);
   const plan = check(req.cohort, req.candidates, req.mapping);
@@ -542,6 +545,16 @@ async function smoke(): Promise<void> {
       const sub = JSON.parse(fs.readFileSync(path.join(runsDir(), rec.run_id, "submission.json"), "utf-8"));
       expect(sub.rule_set.standard_hash === sub.rule_set.effective_hash && sub.rule_set.admin_modified === false && sub.rule_set.disabled.length === 0, `${cohort} ${kind}: 표준 실행의 rule_set 이 표준이 아님`);
     }
+    // 실행 기록 DB 가 닫힌 뒤(예: v1.0.11 이하 macOS 에서 창을 닫았다 다시 연 경우)에도 검증 결과가 기록되어야 한다
+    {
+      const dir = sampleDir("LUNG_CANCER", "good");
+      if (dir) {
+        db.closeDb();
+        const rec = await runFromDir("LUNG_CANCER", dir, SAMPLE_TODAY, "DB 닫힌 뒤 실행");
+        expect(!!(await db.getRun(rec.run_id)), "DB 가 닫힌 뒤 실행: 실행 기록이 DB 에 없음");
+        log(`DB 닫힌 뒤 실행: ${rec.run_id} 기록됨`);
+      }
+    }
     // 위반 상세의 '현재 조건 CSV 저장': 쪽 나누기와 무관하게 조건에 맞는 행이 모두, 그 행만 나와야 한다
     if (dirtyRun) {
       const results = await db.getRuleResults(dirtyRun.run_id);
@@ -693,13 +706,22 @@ async function smoke(): Promise<void> {
 app.whenReady().then(async () => {
   config = readConfig();
   await db.openDb(path.join(app.getPath("userData"), "history.duckdb"));
+  const recovered = await recoverRuns(runsDir());
+  if (recovered.length) console.log(`실행 기록 복구: ${recovered.join(", ")}`);
   loadSavedOverrides();
   registerIpc();
   win = createWindow();
   win.on("closed", () => { win = null; });
   if (SMOKE) win.webContents.once("did-finish-load", () => { setTimeout(() => void smoke(), 800); });
-  app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) win = createWindow(); });
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length) return;
+    win = createWindow();
+    win.on("closed", () => { win = null; });
+    void db.ensureOpen().catch((e) => console.error("실행 기록 DB:", e));
+  });
 });
 
-app.on("window-all-closed", () => { db.closeDb(); if (process.platform !== "darwin" || SMOKE) app.quit(); });
-app.on("before-quit", () => db.closeDb());
+// macOS 는 창을 모두 닫아도 앱이 Dock 에 남는다. 그동안 DB 를 닫으면 창을 다시 열었을 때 실행 기록을 쓸 수 없으므로,
+// DB 는 앱이 실제로 끝날 때(will-quit)만 닫는다. before-quit 는 종료가 취소될 수 있어 쓰지 않는다.
+app.on("window-all-closed", () => { if (process.platform !== "darwin" || SMOKE) app.quit(); });
+app.on("will-quit", () => db.closeDb());

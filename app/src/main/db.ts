@@ -32,15 +32,26 @@ const SCHEMA = [
   `ALTER TABLE rule_results ADD COLUMN IF NOT EXISTS origin VARCHAR DEFAULT 'standard'`,
 ];
 
+let dbFile: string | null = null;
+
 export async function openDb(file: string): Promise<void> {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   inst = await DuckDBInstance.create(file);
   con = await inst.connect();
+  dbFile = file;
   for (const s of SCHEMA) await con.run(s);
 }
 
+/** 앱을 끝낼 때만 닫는다. 닫힌 뒤에 쓰려면 ensureOpen 으로 다시 연다. */
 export function closeDb(): void {
   con?.closeSync(); inst?.closeSync(); con = null; inst = null;
+}
+
+/** 닫혀 있으면 마지막에 연 파일을 다시 연다. 열린 적이 없으면 예외. */
+export async function ensureOpen(): Promise<void> {
+  if (con) return;
+  if (!dbFile) throw new Error("DB 가 열려 있지 않습니다");
+  await openDb(dbFile);
 }
 
 function c(): DuckDBConnection {
