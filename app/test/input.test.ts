@@ -136,3 +136,64 @@ describe("선택 테이블 · 선택 컬럼 (매뉴얼 보완)", () => {
     }
   });
 });
+
+describe("문자 인코딩: 파일 전체로 판정", () => {
+  const NOTE_HEAD = "note_id,person_id,note_date,note_text,note_type_concept_id,note_class_concept_id\n";
+  /** 앞 512KB 넘게 ASCII 만 있고 마지막 행에만 한글이 있는 NOTE 를 정규화한다 */
+  function stageNote(name: string, buf: Buffer) {
+    const dir = path.join(work, name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "NOTE.csv"), buf);
+    const candidates = inspectPaths([dir]);
+    const plan = buildPlan("LYMPHOMA", ["NOTE"], spec, candidates, undefined, []);
+    const out = path.join(work, `${name}-staged`);
+    if (!candidates[0].error) stageInputs(plan.candidates, plan.mapping, out, spec);
+    return { c: candidates[0], out };
+  }
+  const asciiRows = (n: number) => Array.from({ length: n }, (_, i) => `${i + 1},1,2024-01-01,x,32817,0\n`).join("");
+  const n = Math.ceil((512 * 1024) / 24) + 10;
+
+  it("CP949 한글이 512KB 뒤에만 있어도 CP949 로 읽고 '한' 을 보존한다", () => {
+    const tail = Buffer.from([...Buffer.from(`${n + 1},1,2024-01-01,`), 0xc7, 0xd1, ...Buffer.from(",32817,0\n")]);
+    const { c, out } = stageNote("cp949-late", Buffer.concat([Buffer.from(NOTE_HEAD + asciiRows(n)), tail]));
+    expect(c.error).toBeUndefined();
+    expect(c.encoding).toContain("CP949");
+    const staged = fs.readFileSync(path.join(out, "NOTE.csv"), "utf-8");
+    expect(staged).toContain(",한,");
+    expect(staged).not.toContain("\uFFFD");
+  });
+
+  it("UTF-8 (BOM 유무) 와 512KB 경계에 걸친 한글은 UTF-8 로 그대로 읽는다", () => {
+    for (const bom of [false, true]) {
+      const pad = "a".repeat(512 * 1024 - Buffer.byteLength(NOTE_HEAD) - "1,1,2024-01-01,".length - 1);
+      const body = Buffer.from(`${NOTE_HEAD}1,1,2024-01-01,${pad}한글,32817,0\n`, "utf-8");
+      const { c, out } = stageNote(`utf8-${bom}`, bom ? Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), body]) : body);
+      expect(c.encoding).toBe(bom ? "UTF-8 (BOM)" : "UTF-8");
+      expect(fs.readFileSync(path.join(out, "NOTE.csv"), "utf-8")).toContain("한글,");
+    }
+  });
+
+  it("UTF-8·CP949 어느 쪽으로도 읽히지 않으면 오류로 막는다", () => {
+    const { c } = stageNote("bad-enc", Buffer.concat([Buffer.from(NOTE_HEAD + asciiRows(3)), Buffer.from([0xff, 0xff, 0x0a])]));
+    expect(c.error).toMatch(/인코딩/);
+    const bomBad = stageNote("bad-bom", Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(NOTE_HEAD), Buffer.from([0xc7, 0xd1, 0x0a])]));
+    expect(bomBad.c.error).toMatch(/BOM/);
+  });
+});
+
+describe("사전 점검 행 수는 실제 레코드 수", () => {
+  const rowsOf = (name: string, csv: string) => {
+    const dir = path.join(work, name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "PERSON.csv"), csv, "utf-8");
+    return inspectPaths([dir])[0];
+  };
+  it("빈 줄은 세지 않고, 따옴표 안 줄바꿈은 한 행, 헤더만 있으면 0", () => {
+    expect(rowsOf("blank-line", "person_id,value\n1,A\n\n2,B\n").rows).toBe(2);
+    expect(rowsOf("quoted-nl", 'person_id,value\n1,"A\nB"\n').rows).toBe(1);
+    expect(rowsOf("header-only", "person_id,value\n").rows).toBe(0);
+  });
+  it("빈 줄 뒤 행 폭 오류는 원본 파일의 줄 번호로 안내한다", () => {
+    expect(rowsOf("blank-then-short", "person_id,value\n1,A\n\n2\n").error).toMatch(/파일 4번째 줄/);
+  });
+});
